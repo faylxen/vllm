@@ -321,6 +321,44 @@ class OpenAISpeechToText(OpenAIServing):
 
         return prompt
 
+    def _strip_lang_task_prefix(
+        self,
+        token_ids: tuple,
+    ) -> tuple[str | None, tuple]:
+        """Strip auto-detected language and task prefix tokens.
+
+        When language detection is active the decoder prompt is just
+        ``<|startoftranscript|>``, so the model generates
+        ``<|lang|><|task|>[<|notimestamps|>]`` before the actual content.
+        This helper peels off those prefix tokens and returns the detected
+        ISO 639-1 language code (if any) together with the remaining tokens.
+        """
+        from transformers.models.whisper.tokenization_whisper import LANGUAGES
+
+        task_tokens = {"<|transcribe|>", "<|translate|>", "<|notimestamps|>"}
+        detected_lang: str | None = None
+        prefix_end = 0
+
+        for i, tid in enumerate(token_ids):
+            token_str = self.tokenizer.convert_ids_to_tokens(tid)
+            if not isinstance(token_str, str):
+                break
+            # Language token, e.g. "<|en|>"
+            if (
+                token_str.startswith("<|")
+                and token_str.endswith("|>")
+                and token_str[2:-2] in LANGUAGES
+            ):
+                detected_lang = token_str[2:-2]
+                prefix_end = i + 1
+            elif token_str in task_tokens:
+                prefix_end = i + 1
+            else:
+                # First real content or timestamp token — stop stripping.
+                break
+
+        return detected_lang, token_ids[prefix_end:]
+
     def _get_verbose_segments(
         self,
         tokens: tuple,
@@ -490,6 +528,7 @@ class OpenAISpeechToText(OpenAIServing):
         # Non-streaming response.
         total_segments = []
         text_parts = []
+        detected_language: str | None = None
         try:
             assert list_result_generator is not None
             segments_types: dict[str, type[SpeechToTextSegment]] = {
@@ -510,13 +549,31 @@ class OpenAISpeechToText(OpenAIServing):
                 async for op in result_generator:
                     if request.response_format == "verbose_json":
                         assert op.outputs[0].logprobs
+                        tokens = tuple(op.outputs[0].token_ids)
+                        log_probs = op.outputs[0].logprobs
+
+                        # When language was auto-detected the model
+                        # generates <|lang|><|task|>[<|notimestamps|>]
+                        # before the actual content.  Strip those so
+                        # the segment parser sees timestamps first.
+                        if request.language is None:
+                            det_lang, tokens = (
+                                self._strip_lang_task_prefix(tokens)
+                            )
+                            # Keep logprobs aligned with tokens.
+                            log_probs = log_probs[len(
+                                op.outputs[0].token_ids
+                            ) - len(tokens):]
+                            if det_lang and detected_language is None:
+                                detected_language = det_lang
+
                         segments: list[SpeechToTextSegment] = (
                             self._get_verbose_segments(
-                                tokens=tuple(op.outputs[0].token_ids),
+                                tokens=tokens,
                                 segment_class=segment_class,
                                 request=request,
                                 start_time=start_time,
-                                log_probs=op.outputs[0].logprobs,
+                                log_probs=log_probs,
                             )
                         )
 
@@ -526,6 +583,11 @@ class OpenAISpeechToText(OpenAIServing):
                         raw_text = op.outputs[0].text
                         text_parts.append(self.model_cls.post_process_output(raw_text))
             text = "".join(text_parts)
+            # Resolve the language to put in the response: explicit
+            # request value first, then auto-detected, fallback "en".
+            response_language = (
+                request.language or detected_language or "en"
+            )
             if self.task_type == "transcribe":
                 final_response: ResponseType
                 # add usage in TranscriptionResponse.
@@ -543,7 +605,7 @@ class OpenAISpeechToText(OpenAIServing):
                         V,
                         TranscriptionResponseVerbose(
                             text=text,
-                            language=request.language,
+                            language=response_language,
                             duration=str(duration_s),
                             segments=total_segments,
                         ),
@@ -557,7 +619,7 @@ class OpenAISpeechToText(OpenAIServing):
                         V,
                         TranslationResponseVerbose(
                             text=text,
-                            language=request.language,
+                            language=response_language,
                             duration=str(duration_s),
                             segments=total_segments,
                         ),

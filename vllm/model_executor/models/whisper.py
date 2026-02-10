@@ -797,15 +797,10 @@ class WhisperForConditionalGeneration(
     @classmethod
     def validate_language(cls, language: str | None) -> str | None:
         if language is None:
-            # TODO language should be optional and can be guessed.
-            # For now we default to en. See
-            # https://github.com/huggingface/transformers/blob/main/src/transformers/models/whisper/generation_whisper.py#L1520
-            logger.warning(
-                "Defaulting to language='en'. If you wish to transcribe "
-                "audio in a different language, pass the `language` field "
-                "in the TranscriptionRequest."
-            )
-            language = "en"
+            # Language auto-detection: the decoder will predict the
+            # language token from the encoder output, just like the
+            # original Whisper model does natively.
+            return None
         return super().validate_language(language)
 
     @classmethod
@@ -819,14 +814,18 @@ class WhisperForConditionalGeneration(
         request_prompt: str,
         to_language: str | None,
     ) -> PromptType:
-        if language is None:
-            raise ValueError(
-                "Language must be specified when creating the Whisper prompt"
-            )
+        prefix = f"<|prev|>{request_prompt}" if request_prompt else ""
 
-        decoder_text = (
-            f"<|prev|>{request_prompt}" if request_prompt else ""
-        ) + f"<|startoftranscript|><|{language}|><|{task_type}|><|notimestamps|>"
+        if language is None:
+            # Language auto-detection: provide only <|startoftranscript|>
+            # so the decoder predicts <|lang|><|task|><|notimestamps|>
+            # from the encoder output — no second encoding pass needed.
+            decoder_text = f"{prefix}<|startoftranscript|>"
+        else:
+            decoder_text = (
+                f"{prefix}<|startoftranscript|>"
+                f"<|{language}|><|{task_type}|><|notimestamps|>"
+            )
 
         return ExplicitEncoderDecoderPrompt(
             encoder_prompt=TextPrompt(
